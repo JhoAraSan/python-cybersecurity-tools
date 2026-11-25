@@ -232,6 +232,178 @@ eval "$(oh-my-posh init bash --config ~/.poshthemes/craver-style.omp.json)"
 ```
 ---
 
+
+## 🐧 Ubuntu (native Bash): Oh My Posh + Atomic + Nerd Fonts + ble.sh
+
+> **Lab log — 2026-11-24.** This section documents a real Ubuntu Bash troubleshooting session. Unlike the WSL and Windows instructions above, these steps apply to **native Ubuntu Linux**. Tested environment: Bash (\`/bin/bash\`), Oh My Posh \`33.4.0\`, and ble.sh \`0.4.0-devel4+1529427\`.
+
+### Goal and symptoms
+
+Configure the **Atomic** theme in Bash, restore missing glyphs/icons using a Nerd Font, and enable a **transient prompt** so previous commands have a short prompt (for example, \`❯\`) while the active line keeps the full Atomic appearance.
+
+During troubleshooting we observed:
+
+| Symptom / test | Observation | Action / interpretation |
+| --- | --- | --- |
+| Orange/blue boxes and broken icon glyphs in Oh My Posh | Initial terminal screenshot showed missing symbols | Install a Nerd Font **and select it in the terminal profile** |
+| Atomic renders but previous prompts stay expanded | Theme displayed correctly, transient behavior absent | Installing Oh My Posh alone is not enough for this Bash setup |
+| \`echo "$SHELL"\` | \`/bin/bash\` | Use \`oh-my-posh init bash\`, not the Zsh/PowerShell instructions |
+| \`oh-my-posh version\` | \`33.4.0\` | Recorded version for reproducibility |
+| \`echo "$POSH_THEME"\` | Empty | Not a reliable test of which configuration is currently loaded |
+| \`head -n 25 ~/.config/oh-my-posh/atomic.omp.json\` | \`transient_prompt\` was present | JSON property was in place; behavior still missing |
+| \`echo "$BLE_VERSION"\` | \`0.4.0-devel4+1529427\` | ble.sh installation and initialization succeeded |
+| \`oh-my-posh print transient --config ~/.config/oh-my-posh/atomic.omp.json\` | Rendered \`❯\` | The theme could render the transient template; the history behavior required Bash integration |
+| Manual ble.sh transient options | User confirmed: **“perfecto”** | Resolution for this session |
+
+### 1. Install and select a Nerd Font
+
+Install Meslo Nerd Font (if not installed):
+
+\`\`\`bash
+oh-my-posh font install meslo
+fc-cache -fv
+fc-list | grep -i meslo
+\`\`\`
+
+In the terminal's **Preferences → Profile → Custom font**, select **MesloLGM Nerd Font Mono** (or the installed Meslo Nerd Font Mono variant). Merely installing the font does not change the font used by the terminal. Reopen the terminal and verify glyphs:
+
+\`\`\`bash
+printf '\ue0b0 \ue0b2 \uf09b \uf17c \uf120 \uf023\n'
+\`\`\`
+
+### 2. Download and configure Atomic
+
+\`\`\`bash
+mkdir -p "$HOME/.config/oh-my-posh"
+
+curl -fsSL \
+  https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes/atomic.omp.json \
+  -o "$HOME/.config/oh-my-posh/atomic.omp.json"
+\`\`\`
+
+Edit the downloaded file:
+
+\`\`\`bash
+nano "$HOME/.config/oh-my-posh/atomic.omp.json"
+\`\`\`
+
+Add the following **top-level property** to the existing JSON object, separated by a comma from the next property. **Do not replace the complete Atomic JSON file with this fragment**:
+
+\`\`\`json
+"transient_prompt": {
+  "background": "transparent",
+  "foreground": "#7aa2f7",
+  "template": "❯ "
+},
+\`\`\`
+
+Validate and test:
+
+\`\`\`bash
+python3 -m json.tool "$HOME/.config/oh-my-posh/atomic.omp.json" > /dev/null && echo "JSON OK"
+oh-my-posh print transient --config "$HOME/.config/oh-my-posh/atomic.omp.json"
+\`\`\`
+
+If the second command renders \`❯\` but earlier terminal prompts still display Atomic in full, continue with ble.sh. **The print command only renders the configured transient template; it does not activate the interactive feature by itself.**
+
+### 3. Install ble.sh (Bash Line Editor)
+
+For this environment, ble.sh enabled the Bash line-editing integration needed to control previous prompts.
+
+\`\`\`bash
+sudo apt update
+sudo apt install -y git make gawk
+
+git clone --recursive --depth 1 \
+  https://github.com/akinomyoga/ble.sh.git "$HOME/ble.sh"
+
+make -C "$HOME/ble.sh" install PREFIX="$HOME/.local"
+\`\`\`
+
+> If the source directory already exists, do not blindly clone over it. Check \`~/ble.sh\` and reuse the existing installation or consult the upstream installation instructions.
+
+Back up Bash configuration:
+
+\`\`\`bash
+cp "$HOME/.bashrc" "$HOME/.bashrc.bak"
+nano "$HOME/.bashrc"
+\`\`\`
+
+Use the following **single initialization sequence** in \`~/.bashrc\`. Remove/comment older, duplicate \`oh-my-posh init\` lines before adding it:
+
+\`\`\`bash
+# Bash Line Editor: load but attach after the prompt is initialized
+source "$HOME/.local/share/blesh/ble.sh" --noattach
+
+# Oh My Posh — Atomic
+eval "$(oh-my-posh init bash --config "$HOME/.config/oh-my-posh/atomic.omp.json")"
+
+# Explicit transient prompt behavior (working workaround in this session)
+bleopt prompt_ps1_transient=always
+bleopt prompt_ps1_final='$(oh-my-posh print transient --config "$HOME/.config/oh-my-posh/atomic.omp.json")'
+
+# Attach ble.sh once the prompt is ready
+ble-attach
+\`\`\`
+
+Apply changes and verify:
+
+\`\`\`bash
+exec bash
+echo "$BLE_VERSION"
+whoami
+pwd
+ls
+\`\`\`
+
+**Expected behavior:** only the **current** prompt displays the full Atomic segments; previous prompt lines collapse to the blue \`❯\` when commands are executed. This was the desired result reported at the end of the session.
+
+### 4. Troubleshooting checklist
+
+Check the shell, version, and initialization entries:
+
+\`\`\`bash
+echo "$SHELL"
+oh-my-posh version
+grep -nE 'ble.sh|ble-attach|oh-my-posh|prompt_ps1_' "$HOME/.bashrc"
+\`\`\`
+
+Check the theme syntax and transient template:
+
+\`\`\`bash
+python3 -m json.tool "$HOME/.config/oh-my-posh/atomic.omp.json" > /dev/null
+grep -n 'transient_prompt' "$HOME/.config/oh-my-posh/atomic.omp.json"
+oh-my-posh print transient --config "$HOME/.config/oh-my-posh/atomic.omp.json"
+\`\`\`
+
+Check ble.sh in the active interactive session:
+
+\`\`\`bash
+echo "$BLE_VERSION"
+bleopt | grep -E 'prompt_ps1_(transient|final)'
+\`\`\`
+
+Common causes: the terminal profile is not using the Nerd Font; the theme path is wrong; duplicate shell initializers override one another; ble.sh was not loaded or attached; the \`transient_prompt\` block exists but transient handling was not enabled in the interactive Bash session.
+
+**Rollback** (restores the prior Bash configuration only, without uninstalling the font, Oh My Posh or ble.sh):
+
+\`\`\`bash
+cp "$HOME/.bashrc.bak" "$HOME/.bashrc"
+exec bash
+\`\`\`
+
+> **Security/operations note:** Inspect any command before running it. The remote theme and ble.sh source are third-party dependencies; for reproducible environments, pin known-good versions/commits rather than always pulling the latest \`main\`.
+
+### References
+
+- [Oh My Posh — Linux installation](https://ohmyposh.dev/docs/installation/linux)
+- [Oh My Posh — Fonts](https://ohmyposh.dev/docs/installation/fonts)
+- [Oh My Posh — Transient Prompt](https://ohmyposh.dev/docs/configuration/transient)
+- [Oh My Posh — Themes](https://ohmyposh.dev/docs/themes)
+- [ble.sh — upstream repository](https://github.com/akinomyoga/ble.sh)
+
+---
+
 ## 🎯 Final Recommendations
 
 I prefer Transient style!, then I add this lines on `.omp.json`:
