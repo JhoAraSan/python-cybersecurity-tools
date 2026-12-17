@@ -1,0 +1,291 @@
+---
+title: "CyberLab | Bitácora técnica — Parte 2"
+subtitle: "Acceso seguro al laboratorio con WireGuard, OpenSSH y UFW"
+author: "JhoAraSan"
+date: "2026-12-16"
+lang: es
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-copy: true
+  pdf:
+    toc: true
+    number-sections: true
+    colorlinks: true
+execute:
+  enabled: false
+---
+
+> **Alcance:** documentación de la configuración y pruebas realizadas durante diciembre de 2026, en un laboratorio personal Ubuntu + KVM/libvirt. **No contiene claves privadas, credenciales, direcciones públicas completas ni archivos de configuración operativos exportados.** La conexión remota desde Internet no ha sido validada.
+
+# Resumen ejecutivo
+
+Se implementó una VPN WireGuard nativa en Ubuntu para acceso administrativo seguro, con SSH limitado a la dirección del túnel, autenticación exclusiva mediante claves Ed25519, reglas UFW restrictivas y arranque automático controlado con systemd. La conexión desde un Xiaomi 14T con Termux fue validada dentro de la red Wi-Fi local. Se comprobó un handshake WireGuard, transferencia bidireccional, autenticación SSH exitosa y persistencia de servicios/peer después de reiniciar Ubuntu.
+
+**Estado:** conexión VPN y SSH local **VALIDADA**; acceso externo por Starlink **PENDIENTE**.
+
+# 1. Entorno y topología
+
+| Componente | Identificación | Función |
+|---|---|---|
+| Host Ubuntu | `jas-Legion-Slim` | KVM/libvirt, WireGuard, OpenSSH, UFW |
+| Usuario Linux | `jas` | Cuenta de administración SSH |
+| Interfaz Wi-Fi | `wlo1` | Transporte físico local |
+| IP LAN del host al cierre | `192.168.3.137/24` | Endpoint de prueba (sujeta a DHCP) |
+| Interfaz WireGuard | `wg0` | Servidor VPN |
+| VPN del servidor | `10.250.0.1/24` | IP para SSH |
+| Cliente Android | Xiaomi 14T, WireGuard + Termux | VPN `10.250.0.2/32` |
+| Cliente Windows | Pendiente | Reservado `10.250.0.3/32` |
+| Transporte WireGuard | UDP 51820 | IPv4/IPv6 en host |
+| Red virtual `default` | `virbr0`, `192.168.122.1/24` | NAT libvirt |
+| Red virtual `FORTI-LAN` | `virbr1`, `10.44.10.1/24` | Red aislada del laboratorio |
+| Almacenamiento de VM | `/srv/cyberlab/images/` | Discos `fortios.qcow2`, `debian13.qcow2` |
+
+**Separación de alcances:** el acceso SSH al **host** está validado; el acceso a FortiGate/Debian desde la VPN todavía no. No se configuraron rutas ni reglas de forwarding para las redes virtuales.
+
+```{mermaid}
+flowchart TD
+    A["Xiaomi 14T · WireGuard + Termux\n10.250.0.2/32"] -->|Wi-Fi local / UDP 51820| B["Ubuntu wlo1\n192.168.3.137/24"]
+    B --> C["WireGuard wg0\n10.250.0.1/24"]
+    C -->|SSH TCP 22 · Ed25519| D["sshd · usuario jas"]
+    B --- E["KVM/libvirt"]
+    E --- F["FortiGate VM · pendiente de acceso remoto"]
+    E --- G["Debian 13 VM · pendiente de acceso remoto"]
+```
+
+# 2. Preparación, respaldos y controles
+
+Se realizaron respaldos previos de firewall y configuración, en una ruta local restringida de `/srv/cyberlab/backups/host-security/`. Antes de futuras modificaciones, generar un respaldo nuevo:
+
+```bash
+sudo install -d -m 700 /srv/cyberlab/backups/host-security
+sudo cp -a /etc/wireguard/wg0.conf \
+  "/etc/wireguard/wg0.conf.bak-$(date +%Y%m%d-%H%M%S)"
+```
+
+> **Seguridad:** esos respaldos contienen material sensible. Nunca subir `wg0.conf`, `*.key`, `authorized_keys` reales, capturas con claves privadas, logs con credenciales ni exportaciones completas del cliente a un repositorio público.
+
+# 3. Configuración persistente de WireGuard
+
+Instalación base realizada con `wireguard` y `wg-quick`. Ejemplo **sanitizado** del servidor (no copiar el texto `<CLAVE_PRIVADA_DEL_SERVIDOR>` como si fuera una clave válida):
+
+```ini
+# /etc/wireguard/wg0.conf
+[Interface]
+Address = 10.250.0.1/24
+ListenPort = 51820
+PrivateKey = <CLAVE_PRIVADA_DEL_SERVIDOR>
+SaveConfig = false
+
+# Xiaomi 14T
+[Peer]
+PublicKey = <CLAVE_PUBLICA_WIREGUARD_ANDROID>
+AllowedIPs = 10.250.0.2/32
+```
+
+El peer Android fue agregado inicialmente en runtime mediante `wg set` y después persistido en `/etc/wireguard/wg0.conf`. `SaveConfig = false` permite mantener el archivo como fuente explícita de configuración.
+
+```bash
+sudo chmod 600 /etc/wireguard/wg0.conf
+sudo stat -c '%a %U:%G %n' /etc/wireguard/wg0.conf
+sudo wg show wg0
+```
+
+Resultado comprobado: `600 root:root /etc/wireguard/wg0.conf`, peer Android con `AllowedIPs = 10.250.0.2/32`.
+
+## Cliente Android (resumen sanitizado)
+
+```ini
+[Interface]
+PrivateKey = <CLAVE_PRIVADA_ANDROID>
+Address = 10.250.0.2/32
+
+[Peer]
+PublicKey = <CLAVE_PUBLICA_WIREGUARD_UBUNTU>
+AllowedIPs = 10.250.0.1/32
+Endpoint = 192.168.3.137:51820
+PersistentKeepalive = 25
+```
+
+`Endpoint` anterior es **solo local**. `AllowedIPs` restringe el túnel al servidor, no a toda Internet ni a las redes virtuales de libvirt. El keepalive se propuso como ajuste; verificar el valor real en Android si se requiere reproducibilidad exacta.
+
+# 4. Hardening de UFW
+
+Postura implementada: denegar conexiones entrantes por defecto, permitir salientes y denegar tráfico enrutado por defecto. Reglas observadas:
+
+| Interfaz | Puerto/protocolo | Origen | Política |
+|---|---|---|---|
+| `wlo1` | UDP 51820 (IPv4) | Cualquiera | Allow in |
+| `wlo1` | UDP 51820 (IPv6) | Cualquiera (v6) | Allow in |
+| `wg0` | TCP 22 | `10.250.0.0/24` | Allow in hacia `10.250.0.1` |
+
+Verificaciones:
+
+```bash
+sudo ufw status numbered
+sudo ss -lunp | grep ':51820'
+sudo ss -lntp | grep ':22 '
+```
+
+**Precaución:** libvirt instala sus propias reglas/cadenas de filtrado. El tráfico de las VM después de cambios futuros al firewall debe probarse por separado.
+
+# 5. Hardening de OpenSSH
+
+Se configuró `/etc/ssh/sshd_config.d/00-cyberlab-hardening.conf` para escuchar únicamente en el IPv4 del túnel VPN y exigir claves públicas:
+
+```sshconfig
+Port 22
+AddressFamily inet
+ListenAddress 10.250.0.1
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+AllowUsers jas
+MaxAuthTries 3
+X11Forwarding no
+GatewayPorts no
+AllowTcpForwarding local
+LogLevel VERBOSE
+```
+
+Parámetros efectivos comprobados mediante `sudo sshd -T`. El cliente Android generó su propia clave SSH Ed25519 con passphrase en Termux; **solo** su clave pública fue agregada a `~/.ssh/authorized_keys`.
+
+```bash
+# En Android / Termux (no sobrescribir una clave existente):
+ssh-keygen -t ed25519 -a 100 -C "CyberLab-Android"
+
+# En Ubuntu: permisos recomendados para la cuenta jas
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+```
+
+> Añadir la clave pública obtenida desde `cat ~/.ssh/id_ed25519.pub` en Android, sin copiar nunca la privada. No se habilitó autenticación por contraseña.
+
+# 6. Dependencias y arranque en systemd
+
+Ubuntu usaba anteriormente `ssh.socket`; se deshabilitó para evitar que el servicio escuchase fuera del túnel configurado. Se creó el drop-in:
+
+```ini
+# /etc/systemd/system/ssh.service.d/override.conf
+[Unit]
+Requires=wg-quick@wg0.service
+After=wg-quick@wg0.service
+```
+
+Habilitación y verificación:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable wg-quick@wg0.service
+sudo systemctl enable ssh.service
+
+systemctl is-enabled wg-quick@wg0.service
+systemctl is-enabled ssh.service
+systemctl is-enabled ssh.socket
+systemctl show ssh.service -p Requires -p After -p DropInPaths
+```
+
+Resultado observado: `enabled`, `enabled`, `disabled`; dependencias `Requires` y `After` hacia `wg-quick@wg0.service` confirmadas.
+
+# 7. Evidencias y pruebas
+
+## 7.1 Handshake y transporte
+
+En Ubuntu:
+
+```bash
+sudo tcpdump -ni wlo1 udp port 51820
+sudo wg show wg0
+```
+
+Se observaron paquetes UDP en ambos sentidos entre Android y Ubuntu. Interpretación de los tamaños típicos registrados: 148 bytes (inicio de handshake), 92 bytes (respuesta), 32 bytes (keepalive de transporte), además de paquetes de datos de diferentes longitudes.
+
+El servidor reportó un `latest handshake` reciente, un endpoint LAN del Android, ~4.94 KiB recibidos y ~5.07 KiB enviados. Esto evidencia negociación y tráfico bidireccional, no conectividad a Internet.
+
+## 7.2 Acceso SSH por la VPN
+
+En Termux:
+
+```bash
+ssh -i ~/.ssh/id_ed25519 jas@10.250.0.1
+whoami
+hostname
+echo "$SSH_CONNECTION"
+```
+
+Resultados observados:
+
+```text
+jas
+jas-Legion-Slim
+10.250.0.2 <PUERTO_EFIMERO> 10.250.0.1 22
+```
+
+Antes de autorizar la clave, SSH respondió `Permission denied (publickey)`: confirmación de servicio alcanzable con autenticación restrictiva. Después de registrar la clave SSH del Android, el inicio de sesión fue exitoso.
+
+## 7.3 Prueba de reinicio
+
+Tras un reinicio controlado del host se verificó:
+
+| Verificación | Resultado |
+|---|---|
+| `systemctl is-active wg-quick@wg0.service` | `active` |
+| `systemctl is-active ssh.service` | `active` |
+| `systemctl is-active ssh.socket` | `inactive` |
+| `ip -br address show wg0` | `wg0 UNKNOWN 10.250.0.1/24` |
+| `ip -4 -br address show wlo1` | `wlo1 UP 192.168.3.137/24` |
+| `sudo wg show wg0` | Peer Android presente, puerto 51820 |
+| `sudo ufw status numbered` | `Status: active`; reglas conservadas |
+| `sshd` | Escucha solamente en `10.250.0.1:22` |
+| WireGuard | UDP 51820 en IPv4 e IPv6 |
+
+El usuario reconfirmó funcionamiento de VPN y SSH desde Android luego del reinicio. El estado `UNKNOWN` de `wg0` es habitual en interfaces WireGuard, no representa una falla.
+
+# 8. Diagnóstico de conectividad externa y limitaciones
+
+Starlink proveía IPv4 e IPv6 de salida en Ubuntu, además de direcciones IPv6 globales en `wlo1`. Sin embargo, **IPv6 global local ≠ accesibilidad entrante**: se debe revisar el equipo/router Starlink, firewall perimetral, estabilidad del prefijo y rutas de entrada. Tampoco se ha confirmado CGNAT con una comparación WAN-local versus IP pública.
+
+En Android, el APN de datos móviles mostraba `IPv4/IPv6`, pero las pruebas `curl -6` fallaron y `test-ipv6.com` indicó **0/10**. Los comandos `ip -6 addr`/`ip -6 route` en Termux fueron restringidos por permisos Android; ese error no demuestra ausencia de IPv6.
+
+**No se probó WireGuard desde datos móviles con un endpoint público funcional.** La VPN actual utiliza el endpoint `192.168.3.137:51820`, que solo es enrutable en la LAN.
+
+Alternativas a investigar: acceso directo con IPv6 desde un cliente compatible; Tailscale como VPN overlay con NAT traversal y posible relay; o VPS con WireGuard. Mantener UFW/SSH endurecidos. Para Tailscale se necesitará una revisión explícita de reglas de acceso al host, ya que SSH está limitado a `wg0`.
+
+# 9. Pendientes y siguientes pasos
+
+- [x] WireGuard y SSH operativos en la LAN.
+- [x] Peer Android persistente en `wg0.conf`.
+- [x] UFW y autenticación SSH con clave pública.
+- [x] Arranque automático y dependencias systemd.
+- [x] Prueba de reinicio y reconexión Android.
+- [ ] Acceso externo desde Android/Windows.
+- [ ] Determinar CGNAT y políticas de filtrado entrante en Starlink.
+- [ ] Evaluar Tailscale sin sustituir innecesariamente el túnel nativo.
+- [ ] Configurar cliente Windows con su propio peer `10.250.0.3/32` y claves independientes.
+- [ ] Validar acceso VPN a VM FortiGate y Debian 13 (rutas, firewall, NAT, aislamiento).
+- [ ] Incorporar capturas sanitizadas y revisar publicación segura.
+
+# 10. Comandos de auditoría rápida
+
+```bash
+systemctl is-active wg-quick@wg0.service ssh.service ssh.socket
+systemctl is-enabled wg-quick@wg0.service ssh.service ssh.socket
+ip -br address show wg0
+sudo wg show wg0
+sudo ufw status numbered
+sudo ss -lntp | grep ':22 '
+sudo ss -lunp | grep ':51820'
+findmnt /srv/cyberlab
+sudo virsh list --all
+```
+
+**No publicar salidas completas que contengan material privado.** Para futuras bitácoras capturar únicamente pruebas necesarias y difuminar identificadores e información sensible.
+
+---
+
+## Notas de reproducibilidad y publicación
+
+Este documento recoge resultados reales comunicados durante las sesiones del laboratorio, pero no es una copia exacta de todos los archivos del host. Los bloques de ejemplo son plantillas sanitizadas: antes de aplicarlos en otro equipo deben revisarse nombres de interfaces, rutas, direccionamiento, claves, configuración de libvirt, políticas y permisos. El PDF se puede producir localmente con `quarto render docs/Bitacora_CyberLab_Parte_2.qmd --to pdf` siempre que el equipo disponga de Quarto y una distribución TeX compatibles.
